@@ -1,7 +1,9 @@
+import io
 import threading
 
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from app.config import Settings
 from app.main import create_app
@@ -146,3 +148,45 @@ def test_decoding_is_bounded_by_the_semaphore(tmp_path, png_bytes):
         for t in threads:
             t.join()
     assert peak <= 2
+
+
+# Audit finding 4: a public web page opened on a tailnet device could post a
+# form here and make its image the "latest" drop an agent pulls. Browsers
+# always send Origin on such a POST; the CLI sends none.
+# The proxy forwards the routed host; TestClient sends "testserver".
+SITE = "http://testserver"
+
+
+@pytest.mark.parametrize("origin", ["https://evil.example", "null",
+                                    "http://testserver.evil.example",
+                                    "http://testserver:8080"])
+def test_a_cross_site_upload_is_refused_and_stores_nothing(client, png_bytes, origin):
+    response = client.post("/api/uploads", headers={"Origin": origin},
+                           files=[("files", ("x.png", png_bytes, "image/png"))])
+    assert response.status_code == 403
+    assert stored(client) == []
+
+
+def test_the_web_page_itself_may_upload(client, png_bytes):
+    response = client.post("/api/uploads", headers={"Origin": SITE},
+                           files=[("files", ("x.png", png_bytes, "image/png"))])
+    assert response.status_code == 200
+    assert len(stored(client)) == 1
+
+
+def test_a_page_on_a_different_host_is_refused_even_if_routed_here(client, png_bytes):
+    response = client.post("/api/uploads",
+                           headers={"Origin": "https://drop.example.ts.net",
+                                    "Host": "claude-drop:8000"},
+                           files=[("files", ("x.png", png_bytes, "image/png"))])
+    assert response.status_code == 403
+
+
+def test_the_stored_original_carries_no_gps(client):
+    from tests.test_images_scrub import GPS_IFD, located
+
+    body = upload(client, [("files", ("photo.jpg", located("JPEG"), "image/jpeg"))]).json()
+    drop_id = body["accepted"][0]["id"]
+    original = client.get(f"/api/drops/{drop_id}/orig").content
+    with Image.open(io.BytesIO(original)) as img:
+        assert not img.getexif().get_ifd(GPS_IFD)

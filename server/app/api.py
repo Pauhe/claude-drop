@@ -11,6 +11,7 @@ import shutil
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Query, Request, Response
 from fastapi import HTTPException as FastAPIHTTPException
@@ -60,6 +61,26 @@ def _spooled_size(item: StarletteUploadFile) -> int:
     return size
 
 
+def same_origin(request: Request) -> bool:
+    """Whether a request may come from the page it claims, or from no page.
+
+    A cross-site form POST needs no CORS preflight, so without this any web
+    page opened on a tailnet device could plant the "latest" drop an agent
+    pulls. Browsers send Origin on every POST; the CLI and curl send none.
+
+    The Origin is compared with the Host the request was routed under rather
+    than with a configured URL: the reverse proxy forwards its own normalised
+    host, which is the only one that reaches this service from a browser, and
+    the check then needs no hostname in this repository or its config.
+    "null" (sandboxed frames, file://) has no host and is refused.
+    """
+    origin = request.headers.get("origin")
+    if origin is None:
+        return True
+    host = request.headers.get("host", "")
+    return bool(host) and urlsplit(origin).netloc.lower() == host.lower()
+
+
 @router.post("/api/uploads")
 async def upload(request: Request) -> JSONResponse:
     """Accept up to max_files parts, each at most max_file_bytes.
@@ -76,6 +97,11 @@ async def upload(request: Request) -> JSONResponse:
     settings = request.app.state.settings
     store = request.app.state.store
     slots = request.app.state.decode_slots
+
+    if not same_origin(request):
+        origin = request.headers["origin"]
+        log.warning("upload: refused cross-site request from origin %r", origin[:100])
+        return JSONResponse({"error": "cross-site upload refused"}, status_code=403)
 
     try:
         form = await request.form(max_files=settings.max_files_per_request)
@@ -119,7 +145,7 @@ async def upload(request: Request) -> JSONResponse:
                         upload.file.seek(0)
                         payload = upload.file.read()
                         return store.publish(batch=batch, filename=name,
-                                             original=payload,
+                                             original=images.scrub(payload),
                                              normalised=images.normalise(payload))
 
                 drop = await run_in_threadpool(work)

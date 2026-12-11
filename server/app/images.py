@@ -8,6 +8,9 @@ arrives unreadable.
 from __future__ import annotations
 
 import io
+import re
+import struct
+import zlib
 from dataclasses import dataclass
 
 import pillow_heif
@@ -208,3 +211,65 @@ def normalise(data: bytes) -> Normalised:
                           f"{type(exc).__name__}: {exc}")
 
     return Normalised("image", media_type, variants, original[0], original[1], None)
+
+
+_XMP = re.compile(rb"<x:xmpmeta.*?</x:xmpmeta>", re.DOTALL)
+_SCRUBBED = {"image/jpeg", "image/png", "image/webp", "image/heic"}
+
+
+def scrub(data: bytes) -> bytes:
+    """Remove location and camera metadata from an original, in place.
+
+    The original is kept so `--full` and the web download hand out untouched
+    pixels, so nothing is re-encoded: the EXIF block is overwritten with one
+    that keeps only the orientation (without it the original would display
+    sideways), zero-padded to the same length, and an XMP packet is blanked
+    with spaces. Same length means every offset in the container stays valid;
+    only PNG checksums its chunks, so those are recomputed.
+
+    TIFF and BMP are left alone: in a TIFF the EXIF block is the file's own
+    directory, and BMP carries none.
+    """
+    media_type = detect_media_type(data)
+    if media_type not in _SCRUBBED:
+        return data
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            raw = img.info.get("exif") or b""
+            orientation = img.getexif().get(0x0112)
+    except Exception:  # noqa: BLE001 — undecodable: normalise() reports it
+        return data
+
+    out = bytearray(data)
+    tiff = raw[6:] if raw.startswith(b"Exif\x00\x00") else raw
+    if tiff:
+        keep = Image.Exif()
+        if orientation:
+            keep[0x0112] = orientation
+        replacement = keep.tobytes()[6:]
+        at = data.find(tiff)
+        if at < 0:
+            # pillow_heif reports the block with its orientation reset (HEIF
+            # rotates through irot), so it differs from the file by that value;
+            # the header and length are the same.
+            at = data.find(b"Exif\x00\x00" + tiff[:8])
+            at = at + 6 if at >= 0 else -1
+        if at >= 0 and len(replacement) <= len(tiff):
+            out[at:at + len(tiff)] = replacement.ljust(len(tiff), b"\x00")
+    for match in _XMP.finditer(data):
+        out[match.start():match.end()] = b" " * (match.end() - match.start())
+
+    if media_type == "image/png":
+        _recrc_png(out)
+    return bytes(out)
+
+
+def _recrc_png(png: bytearray) -> None:
+    pos = 8
+    while pos + 12 <= len(png):
+        (length,) = struct.unpack(">I", png[pos:pos + 4])
+        end = pos + 8 + length
+        if end + 4 > len(png):
+            return
+        png[end:end + 4] = struct.pack(">I", zlib.crc32(png[pos + 4:end]))
+        pos = end + 4
