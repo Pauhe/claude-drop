@@ -68,12 +68,20 @@ def same_origin(request: Request) -> bool:
     page opened on a tailnet device could plant the "latest" drop an agent
     pulls. Browsers send Origin on every POST; the CLI and curl send none.
 
-    The Origin is compared with the Host the request was routed under rather
-    than with a configured URL: the reverse proxy forwards its own normalised
-    host, which is the only one that reaches this service from a browser, and
-    the check then needs no hostname in this repository or its config.
+    Sec-Fetch-Site decides when present (every current browser sends it, and
+    a page cannot set it): only "same-origin", or "none" for a user-initiated
+    request, passes. "same-site" does not — every tailnet service shares
+    *.ts.net. This needs no hostname and survives a proxy that forwards its
+    upstream's Host (plain Nginx proxy_pass sends "claude-drop:8000").
+
+    Older browsers fall back to comparing Origin with the Host the request
+    arrived under, which holds when the proxy forwards the browser's Host.
     "null" (sandboxed frames, file://) has no host and is refused.
+    The order follows Go's net/http CrossOriginProtection.
     """
+    site = request.headers.get("sec-fetch-site")
+    if site is not None:
+        return site in ("same-origin", "none")
     origin = request.headers.get("origin")
     if origin is None:
         return True
@@ -99,7 +107,7 @@ async def upload(request: Request) -> JSONResponse:
     slots = request.app.state.decode_slots
 
     if not same_origin(request):
-        origin = request.headers["origin"]
+        origin = request.headers.get("origin", "")
         log.warning("upload: refused cross-site request from origin %r", origin[:100])
         return JSONResponse({"error": "cross-site upload refused"}, status_code=403)
 

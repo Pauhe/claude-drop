@@ -182,6 +182,31 @@ def test_a_page_on_a_different_host_is_refused_even_if_routed_here(client, png_b
     assert response.status_code == 403
 
 
+# Behind a reverse proxy that does not forward the browser's Host (plain
+# Nginx proxy_pass sends the upstream's "claude-drop:8000"), Origin and Host
+# never match. Browsers since 2023 say directly whether a request is
+# same-origin, in a header a page cannot set.
+@pytest.mark.parametrize("site", ["same-origin", "none"])
+def test_the_web_page_may_upload_through_a_proxy_that_rewrites_host(client, png_bytes, site):
+    response = client.post("/api/uploads",
+                           headers={"Origin": "https://drop.example.ts.net",
+                                    "Host": "claude-drop:8000",
+                                    "Sec-Fetch-Site": site},
+                           files=[("files", ("x.png", png_bytes, "image/png"))])
+    assert response.status_code == 200
+
+
+# same-site matters here: every tailnet service shares *.ts.net.
+@pytest.mark.parametrize("site", ["cross-site", "same-site"])
+def test_a_browser_saying_cross_site_is_refused_even_with_a_matching_origin(
+        client, png_bytes, site):
+    response = client.post("/api/uploads",
+                           headers={"Origin": SITE, "Sec-Fetch-Site": site},
+                           files=[("files", ("x.png", png_bytes, "image/png"))])
+    assert response.status_code == 403
+    assert stored(client) == []
+
+
 def test_the_stored_original_carries_no_gps(client):
     from tests.test_images_scrub import GPS_IFD, located
 

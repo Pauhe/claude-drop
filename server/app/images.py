@@ -223,9 +223,13 @@ def scrub(data: bytes) -> bytes:
     The original is kept so `--full` and the web download hand out untouched
     pixels, so nothing is re-encoded: the EXIF block is overwritten with one
     that keeps only the orientation (without it the original would display
-    sideways), zero-padded to the same length, and an XMP packet is blanked
-    with spaces. Same length means every offset in the container stays valid;
-    only PNG checksums its chunks, so those are recomputed.
+    sideways), zero-padded to the same length, and XMP is blanked with
+    spaces. Same length means every offset in the container stays valid.
+
+    In a JPEG every XMP APP1 segment is blanked whole, including extended
+    XMP, whose packet is split across segments. A PNG has no offsets, so its
+    text chunks (tEXt, zTXt, iTXt — compressed ones can carry XMP or a hex
+    EXIF profile no byte search finds) are dropped and the CRCs recomputed.
 
     TIFF and BMP are left alone: in a TIFF the EXIF block is the file's own
     directory, and BMP carries none.
@@ -256,20 +260,60 @@ def scrub(data: bytes) -> bytes:
             at = at + 6 if at >= 0 else -1
         if at >= 0 and len(replacement) <= len(tiff):
             out[at:at + len(tiff)] = replacement.ljust(len(tiff), b"\x00")
-    for match in _XMP.finditer(data):
-        out[match.start():match.end()] = b" " * (match.end() - match.start())
-
-    if media_type == "image/png":
-        _recrc_png(out)
+    if media_type == "image/jpeg":
+        _blank_jpeg_xmp(out)
+    elif media_type == "image/png":
+        return _rewrite_png(out)
+    else:
+        for match in _XMP.finditer(data):
+            out[match.start():match.end()] = b" " * (match.end() - match.start())
     return bytes(out)
 
 
-def _recrc_png(png: bytearray) -> None:
+_JPEG_XMP = (b"http://ns.adobe.com/xap/1.0/\x00",
+             b"http://ns.adobe.com/xmp/extension/\x00")
+
+
+def _blank_jpeg_xmp(jpeg: bytearray) -> None:
+    """Blank every XMP APP1 payload after its namespace, segment by segment.
+
+    A byte search for the packet would span an extended packet's segments
+    and overwrite the markers between them."""
+    pos = 2
+    while pos + 4 <= len(jpeg) and jpeg[pos] == 0xFF:
+        marker = jpeg[pos + 1]
+        if marker == 0xFF:                          # fill byte
+            pos += 1
+            continue
+        if marker in (0xD9, 0xDA):                  # EOI, start of scan
+            return
+        if marker == 0x01 or 0xD0 <= marker <= 0xD7:  # no length field
+            pos += 2
+            continue
+        end = pos + 2 + int.from_bytes(jpeg[pos + 2:pos + 4], "big")
+        if marker == 0xE1:
+            for ns in _JPEG_XMP:
+                if jpeg[pos + 4:pos + 4 + len(ns)] == ns:
+                    start = pos + 4 + len(ns)
+                    jpeg[start:end] = b" " * max(0, min(end, len(jpeg)) - start)
+                    break
+        pos = end
+
+
+_PNG_TEXT = {b"tEXt", b"zTXt", b"iTXt"}
+
+
+def _rewrite_png(png: bytearray) -> bytes:
+    out = bytearray(png[:8])
     pos = 8
     while pos + 12 <= len(png):
         (length,) = struct.unpack(">I", png[pos:pos + 4])
         end = pos + 8 + length
         if end + 4 > len(png):
-            return
-        png[end:end + 4] = struct.pack(">I", zlib.crc32(png[pos + 4:end]))
+            break
+        if bytes(png[pos + 4:pos + 8]) not in _PNG_TEXT:
+            out += png[pos:end]
+            out += struct.pack(">I", zlib.crc32(png[pos + 4:end]))
         pos = end + 4
+    out += png[pos:]
+    return bytes(out)
