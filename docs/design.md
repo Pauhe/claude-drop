@@ -49,8 +49,13 @@ images for you"; Claude runs `drop pull` itself and reads the paths it prints.
   (`https://drop.example.ts.net/` in this document).
 - Anyone on a tailnet device can upload, list, download and delete drops.
   `DELETE` being open is consistent with that rather than an oversight.
-- **Stored originals keep their EXIF, including GPS.** Only normalised variants
-  are stripped.
+- **Uploads only from the page itself.** A browser POST whose `Origin` names
+  another host than the one the request was routed under is refused with 403,
+  so a public web page opened on a tailnet device cannot plant the "latest"
+  drop. The CLI sends no `Origin` and is unaffected.
+- **Stored originals lose GPS and camera EXIF**, in place and without
+  re-encoding: the EXIF block keeps only the orientation, XMP is blanked.
+  JPEG, PNG, WebP and HEIC are covered; TIFF and BMP are stored as uploaded.
 - No credential exists on the VMs, so none can leak from them.
 
 ## Infrastructure context

@@ -44,10 +44,12 @@ What it handles so you do not have to:
 **There is no application login. The private network is the boundary.** Anyone
 who can reach the service can upload, list, download and delete drops. Only
 deploy it where every device that can reach it is yours (e.g. a personal
-tailnet), never on the public internet. Stored originals keep their EXIF,
-including GPS; only the normalised variants are stripped. See
-[`docs/design.md`](docs/design.md) for why the earlier token-based draft was
-dropped.
+tailnet), never on the public internet. Uploads from other web pages are
+refused (403), so a site opened on one of those devices cannot plant a drop.
+Stored JPEG, PNG, WebP and HEIC originals keep their pixels but lose EXIF
+other than orientation, XMP and PNG text chunks; TIFF and BMP are stored as
+uploaded. See [`docs/design.md`](docs/design.md) for why the earlier
+token-based draft was dropped.
 
 ## Run the service
 
@@ -65,7 +67,11 @@ docker run -d --name claude-drop --network drop-proxy \
 No port is published: put it behind a reverse proxy on the same Docker network
 (upstream `claude-drop:8000`) that is reachable only from your private network,
 and raise the proxy's request size limit (e.g. `client_max_body_size 550m` in
-Nginx); at the common 1 MB default every phone photo fails with 413. Limits,
+Nginx); at the common 1 MB default every phone photo fails with 413. Current
+browsers mark the page's own uploads as same-origin themselves; for older ones
+(e.g. Safari before 16.4) the proxy must forward the browser's host
+(`proxy_set_header Host $host`, as Nginx Proxy Manager does), or their uploads
+get 403. Limits,
 quota and retention are configurable via `DROP_*` environment variables, see
 [`server/app/config.py`](server/app/config.py). Defaults: 25 MB per file, 20
 files per upload, 8 GB quota, 30 days or 500 drops.
